@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { X, Pencil, Minus, Plus } from 'lucide-react';
 import { AccountingClientMonth, AccountingSegment, setAccountingPayment } from '@/lib/accountingApi';
 import { createOwedSession } from '@/lib/owedSessionsApi';
@@ -47,6 +47,11 @@ export default function MonthBreakdownModal({
   const [error, setError] = useState('');
   const [addingOwed, setAddingOwed] = useState(false);
   const [owedAddedForSegment, setOwedAddedForSegment] = useState<number | null>(null);
+  // Valor optimista mientras se manda el +/- de sueltas: sin esto, cada
+  // clic parte del valor del servidor (que no ha llegado aún) y "pum,
+  // pum, pum" rápido no suma, hay que esperar a cada respuesta.
+  const [pendingCharged, setPendingCharged] = useState<Record<number, number>>({});
+  const chargedDebounce = useRef<Record<number, ReturnType<typeof setTimeout>>>({});
 
   // Sin importe propio guardado, "Cantidad recibida" sigue al total si cambia.
   useEffect(() => {
@@ -85,11 +90,27 @@ export default function MonthBreakdownModal({
     }
   }
 
-  function changeCharged(seg: AccountingSegment, next: number) {
+  function changeCharged(segmentIndex: number, seg: AccountingSegment, next: number) {
+    const current = pendingCharged[segmentIndex] ?? seg.chargedExtraSessions ?? 0;
     const max = seg.extraSessions ?? 0;
     const clamped = Math.max(0, Math.min(next, max));
-    if (clamped === seg.chargedExtraSessions) return;
-    persist({ chargedExtraSessions: clamped });
+    if (clamped === current) return;
+    setPendingCharged((prev) => ({ ...prev, [segmentIndex]: clamped }));
+
+    // Varios clics seguidos solo mandan la última cantidad: una petición
+    // por clic no daba tiempo a que la pantalla ya reflejara el clic
+    // anterior antes del siguiente.
+    if (chargedDebounce.current[segmentIndex]) clearTimeout(chargedDebounce.current[segmentIndex]);
+    chargedDebounce.current[segmentIndex] = setTimeout(async () => {
+      try {
+        await persist({ chargedExtraSessions: clamped });
+      } finally {
+        setPendingCharged((prev) => {
+          const { [segmentIndex]: _removed, ...rest } = prev;
+          return rest;
+        });
+      }
+    }, 350);
   }
 
   // No descuenta nada: solo apunta las que faltaron como clases debidas.
@@ -179,40 +200,42 @@ export default function MonthBreakdownModal({
 
                 {/* Dar más del cupo no se cobra por defecto: el admin elige
                     cuántas de esas sueltas quiere cobrar aparte. */}
-                {!!seg.extraSessions && (
-                  <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-amber-50 px-2.5 py-2">
-                    <div className="min-w-0">
-                      <p className="text-xs font-medium text-amber-800">
-                        Ha dado {seg.extraSessions} {seg.extraSessions === 1 ? 'clase de más' : 'clases de más'}
-                      </p>
-                      <p className="mt-0.5 text-[11px] text-amber-700">
-                        Cobrar {seg.chargedExtraSessions ?? 0} × {seg.pricePerSession}€
-                        {!!seg.chargedExtraSessions && ` = +${seg.extraAmount}€`}
-                      </p>
+                {!!seg.extraSessions && (() => {
+                  const charged = pendingCharged[i] ?? seg.chargedExtraSessions ?? 0;
+                  const extraAmount = Math.round(charged * (seg.pricePerSession ?? 0) * 100) / 100;
+                  return (
+                    <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-amber-50 px-2.5 py-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-amber-800">
+                          Ha dado {seg.extraSessions} {seg.extraSessions === 1 ? 'clase de más' : 'clases de más'}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-amber-700">
+                          Cobrar {charged} × {seg.pricePerSession}€
+                          {!!charged && ` = +${extraAmount}€`}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => changeCharged(i, seg, charged - 1)}
+                          disabled={charged <= 0}
+                          className="flex h-6 w-6 items-center justify-center rounded-md border border-amber-300 text-amber-800 hover:bg-amber-100 disabled:opacity-40"
+                        >
+                          <Minus size={12} />
+                        </button>
+                        <span className="w-4 text-center text-sm font-bold text-amber-800">{charged}</span>
+                        <button
+                          type="button"
+                          onClick={() => changeCharged(i, seg, charged + 1)}
+                          disabled={charged >= (seg.extraSessions ?? 0)}
+                          className="flex h-6 w-6 items-center justify-center rounded-md border border-amber-300 text-amber-800 hover:bg-amber-100 disabled:opacity-40"
+                        >
+                          <Plus size={12} />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => changeCharged(seg, (seg.chargedExtraSessions ?? 0) - 1)}
-                        disabled={saving || (seg.chargedExtraSessions ?? 0) <= 0}
-                        className="flex h-6 w-6 items-center justify-center rounded-md border border-amber-300 text-amber-800 hover:bg-amber-100 disabled:opacity-40"
-                      >
-                        <Minus size={12} />
-                      </button>
-                      <span className="w-4 text-center text-sm font-bold text-amber-800">
-                        {seg.chargedExtraSessions ?? 0}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => changeCharged(seg, (seg.chargedExtraSessions ?? 0) + 1)}
-                        disabled={saving || (seg.chargedExtraSessions ?? 0) >= (seg.extraSessions ?? 0)}
-                        className="flex h-6 w-6 items-center justify-center rounded-md border border-amber-300 text-amber-800 hover:bg-amber-100 disabled:opacity-40"
-                      >
-                        <Plus size={12} />
-                      </button>
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             ))
           )}
